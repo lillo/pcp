@@ -30,4 +30,4 @@ See [formal/README.md](formal/README.md) for detailed instructions, expected out
 
 ## License
 
-This software is a research prototype. The Tamarin model is release MIT license.
+This software is a research prototype. The Tamarin model is release under the MIT license.
