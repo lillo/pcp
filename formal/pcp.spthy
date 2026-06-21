@@ -1,0 +1,786 @@
+theory PCP
+begin
+
+/*
+ * Proof-Carrying Payloads
+ *
+ * What the model covers:
+ *   - setup of the EM and KA signing keys, and the monotonic checkpoint counter that anchors subscriber freshness;
+ *   - publisher enrollment into the credential accumulator (KA issuance, EM admission);
+ *   - credential soft and hard revocations;
+ *   - honest communication flow: a publisher emitting payload + binding digest + zero-knowledge proof, and a subscriber verifying and accepting it;
+ *   - epoch rollover with ReadAuth re-keying.
+ *
+ * What the model abstracts:
+ *   - ReadAuth profile. The model targets the Epoch Group Key profile: per-scope-epoch shared master key, no per-message policy, no subscriber attributes. 
+ *   - Authority compromise. The model represents adaptive corruption via reveal rules for the publisher (reveal_cred, reveal_symkey, reveal_msg) 
+ *     and the subscriber (reveal_subreadkey). Threat T6 (KA read-side master-key compromise) is not modelled because in the Epoch Group Key profile threat T6 has the same
+ *     effect on G1 as threat T5 (both expose ~msk). Threat T7 (EM signing-key compromise) is not modelled, and its confidentiality
+ *     facet is established by hand in the paper.
+ *   - Security-goal -> lemma mapping:
+ *       G1 Payload confidentiality  ->  payload_secrecy
+ *       G2 Forward secrecy          ->  post_hard_rev_forward_secrecy
+ *       G3 Backward secrecy         ->  post_join_backward_secrecy
+ *       G4 Write-auth soundness     ->  acceptance_implies_enrollment 
+ *       G6 Binding soundness        ->  binding_soundness 
+ *       G7 Contained authority      ->  EM-side facet: enroll_requires_ka_auth, softrevoke_requires_ka_auth, epochadvance_requires_ka_auth;
+ *                                       KA-side facet: in the paper.
+ *
+ *     Note: G4 holds relative to an honest accumulator.
+ *
+ * ==========================================================================
+ * HOW THE CRYPTOGRAPHY IS MODELLED
+ * ==========================================================================
+ *
+ * (1) HASHING (Poseidon). Poseidon is ONE primitive, used in three domain-separated ways; each use has its own free function symbol, so
+ *     the three uses can never collide:
+ *         wid = Poseidon(cred)      ->  h(cred)          [h/1, builtin]
+ *         d   = Poseidon(k, m)      ->  hpair(k, m)      [hpair/2]
+ *         nym = Poseidon(cred, eid) ->  pnym(cred, eid)  [pnym/2]
+ *     `h` is the unary hash of the `hashing` builtin (so not in the `functions` block); `hpair` and `pnym` are declared below.
+ *
+ * (2) SIGNATURES / AEAD / READAUTH WRAP. Three crypto layers are distinct in the model.
+ *     (a) Signing. The `signing` builtin (sign/verify/pk) models the EdDSA signatures sigma_ka and sigma_em.
+ *     (b) AEAD body. The `symmetric-encryption` builtin (senc/sdec) models AES-GCM on the payload: the publisher emits
+ *         c = senc(m, k), the subscriber recovers m via the equation sdec(senc(m, k), k) = m. AEAD nonces and authentication tags
+ *         are abstracted away. Pattern-matching on senc(m, k) at the subscriber side enforces key-bound recovery.
+ *     (c) ReadAuth wrap. The custom symbols encaps/decaps with public parameter pp model the abstract ReadAuth.Encaps/Decaps API:
+ *             ct_auth = encaps(pp(msk), k)
+ *                   k = decaps(msk, encaps(pp(msk), k))           [eq.]
+ *         The publisher reads pp(msk) from !ReadAuthParams; the subscriber reads msk from !SubReadKey. 
+ *         Note nobody can derive msk from pp(msk).
+ *
+ * (3) ZERO-KNOWLEDGE PROOF (Groth16). A proof is the term zkp(crs, x, w, r):
+ *     - crs: common reference string (encoding proving and verification keys);
+       - x public statement;
+       - w private witness;
+       - r a randomness.
+       Its only destructor is pubParams(zkp(crs,x,w,r)) = x: the statement x can be extracted, but w and r cannot.  
+       The proof attests that the writer knows a credential cred such that
+ *       (i)   its leaf wid = Poseidon(cred) is in the accumulator set of the Merkle tree,
+ *       (ii)  the binding digest d  = Poseidon(k, m), and
+ *       (iii) the pseudonym    nym = Poseidon(cred, eid).
+ *     Unlike a signature there is no `verify` equation; we adopt the approach based on restriction by
+ *     [Sabina Fischlin, "Formalising Zero-Knowledge Proofs in the Symbolic Model", MSc thesis, ETH Zurich 2021]: a proof counts as valid
+ *     only when a restriction certifies that (x, w) satisfy clauses (ii)-(iii), while checking clause (i) is delegated to set membership, below.
+ *
+ *     Note that the paper splits the trusted-setup output of Groth16 into a proving key pk_gr (used by the prover) and a verification key vk_gr
+ *     (used by the verifier). In this model both are collapsed into the single public CRS term ~crs published by the Gen_CRS rule. 
+ *     There is no algebraic verify equation that would take vk_gr as an argument: soundness is enforced by the restriction PCP_ZK_OK, which inspects the
+ *     proof term directly and decomposes it into (x, w).
+ *
+ * (4) ACCUMULATOR MEMBERSHIP / SET MEMBERSHIP. Tamarin has no a builtin tree theory so we model Merkle tree and the corresponding 
+ *     computation as a persistent fact
+ *         !Enrolled(sid, eid, wid)
+ *     read as "accumulator leaf wid is admitted in scope sid at epoch eid". 
+ *     The fact is keyed by wid only: the EM learns wid (= h(cred)), never cred or the device.
+ *     Membership is the presence of this fact; the accumulator root and the tree path are not modeled.
+ *
+ * (5) CHECKPOINT COUNTER -> NATIVE NATURAL NUMBER. The checkpoint sequence number is a Tamarin natural (sort `nat`, written %seq), so its strict
+ *     order << is built in. 
+ */
+
+builtins: signing, hashing, symmetric-encryption, natural-numbers
+
+functions: hpair/2            // Poseidon(k, m)      : binding digest d   
+functions: pnym/2             // Poseidon(cred, eid) : per-epoch pseudonym nym
+functions: zkp/4              // Groth16 proof term  : zkp(crs, x, w, r)  
+functions: pubParams/1        // public statement x of a proof (no destructor for w, r)
+functions: encaps/2           // ReadAuth.Encaps(pp, k)   -> ct_auth      
+functions: decaps/2           // ReadAuth.Decaps(msk, ct) -> k            
+functions: pp/1               // ReadAuth public key associted to msk     
+
+equations: pubParams(zkp(crs, x, w, r)) = x                  // extract the public statement
+equations: decaps(msk, encaps(pp(msk), k)) = k               // decap a correct key.
+
+/* Subscriber freshness: a subscriber advances its local checkpoint
+   counter only to a strictly larger value. This is a  modelling choice, slightly stricter than the paper's
+   Alg.~2 (verify-before-decrypt), whose freshness check rejects a checkpoint only when seq < seq_local and so ADMITS equal seq.
+   This does not weaken the guarantees: EM_EmitCheckpoint emits <eid, accRoot, seq> non-deterministically, with
+   seq decoupled from accRoot, so any acceptance of a given (proof, nym, wid) against a given root that the real system reaches with a repeated
+   seq is equally reachable in the model under a strictly larger seq. The correspondence and secrecy lemmas quantify over the acceptance event
+   irrespective of its seq, so none of them is affected. */
+restriction strict_advance:
+    "All S sid %a %b #i. StateFlow(S, sid, %a, %b) @ i ==> %a << %b"
+
+/* ----------------------------------------------------------------
+ * Standing principals and state.
+ *
+ * The rules below set up the long-lived actors (the EM and KA signing keypairs) and the per-scope / per-subscriber state the rest of the
+ * protocol builds on (the EM's checkpoint counter, a subscriber's freshness counter). 
+ *
+ * There is no publisher initialization rule: a publisher keeps no standalone local state to initialize. It enters the system through enrollment
+ * (rules KA_IssueWriteCredential / EM_Enroll), which leave it two persistent facts:
+ *     !Credential(P, sid, eid, cred) --- stores for publisher P its secret write credential cred for (sid, eid); its accumulator leaf is wid = h(cred). 
+ *                                        
+ *     !Enrolled(sid, eid, wid)       --- wid has been admitted into the scope's accumulator for (sid, eid). Keyed by wid only. 
+
+ * The publisher then uses rules in Pub_ProduceEnvelope, consuming those facts, to produce envelopes.
+ * It matches its own !Credential against the wid-keyed !Enrolled by recomputing wid = h(cred).
+ * Unlike a subscriber it holds no monotonic counter, it simply attaches the latest checkpoint it received.
+ * ---------------------------------------------------------------- */
+
+/* The rule EM_Setup generates the Epoch Manager's long-term signing keypair.
+   It generates a fresh ~skEM used to initialize the ECDSA private key that is 
+   represented by the persistent fact !EMKey(~skEM). Then, it publishes the public key with the fact 
+   (Out(pk(~skEM))), so the Dolev-Yao adversary holds it. It then Records EMSetup()
+   and OnlyOnce(<'emsetup'>) on the trace. The `once` restriction ensures that the EM identity is unique. */
+rule EM_Setup:
+    [ Fr(~skEM) ]
+  --[ EMSetup(), OnlyOnce(<'emsetup'>) ]->
+    [ !EMKey(~skEM), Out(pk(~skEM)) ]
+
+/* The rule KA_Setup generates the Key Authority's long-term signing keypair.
+   It generates a fresh ~skKA to produce the private key !KAKey(~skKA) and 
+   the verification key !KAVk(pk(~skKA)). It publishes pk(~skKA) to make it known to the adversary,  
+   records KASetup() and OnlyOnce(<'kasetup'>) on the trace. The `once` restriction ensures that the KA key is unique. */
+rule KA_Setup:
+    [ Fr(~skKA) ]
+  --[ KASetup(), OnlyOnce(<'kasetup'>) ]->
+    [ !KAKey(~skKA), !KAVk(pk(~skKA)), Out(pk(~skKA)) ]
+
+/* The EM_InitCounter rule seeds the EM's per-scope checkpoint counter. 
+   It produces the linear fact EMCtr($sid, %1) (with counter at 1).
+   It records OnlyOnce(<'emctr',$sid>) on the trace, so the counter is initialised once per scope.  */
+rule EM_InitCounter:
+    [ ]
+  --[ OnlyOnce(<'emctr', $sid>) ]->
+    [ EMCtr($sid, %1) ]
+
+/* The EM_EmitCheckpoint rule emits one signed checkpoint and advance the counter.
+   It consumes the signing key !EMKey(~skEM) and the current counter EMCtr($sid, %seq),  
+   produces a EM-signed checkpoint chk = <sid,eid,accRoot,seq> on the network (Out(<chk,sign(chk,~skEM)>)),
+   and increments the counter by one, through the fact EMCtr($sid, %seq %+ %1).
+   Finally, it records EMEmit(sid,eid,accRoot,seq) on the trace.
+
+   This rule is not stricly tied to enrollment as in the paper but fires non-deterministically, so
+   $eid and $accRoot are arbitrary public values, not derived from any accumulator state. 
+   This is a deliberate over-approximation: the model allows more behaviours than in the paper, so it cannot hide an attack and
+   the protocol's guarantees are unaffected.  */
+rule EM_EmitCheckpoint:
+    let chk = <$sid, $eid, $accRoot, %seq> in
+    [ !EMKey(~skEM), EMCtr($sid, %seq) ]
+  --[ EMEmit($sid, $eid, $accRoot, %seq) ]->
+    [ Out(<chk, sign(chk, ~skEM)>), EMCtr($sid, %seq %+ %1) ]
+
+/* The Sub_Init rule initialises a subscriber's local freshness state. It has no
+   premises, produces SubState($S,$sid,%1) (local checkpoint counter at 1),
+   which Sub_AcceptEnvelope rules later advances, and records SubInit($S,$sid) and
+   OnlyOnce(<'SubInit',$S,$sid>) on the trace. There may be one init per (subscriber, scope). */
+rule Sub_Init:
+    [ ]
+  --[ OnlyOnce(<'SubInit', $S, $sid>), SubInit($S, $sid) ]->
+    [ SubState($S, $sid, %1) ]
+
+/* Restrictions. A Tamarin restriction is a trace-level axiom: it discards
+   from the analysis every execution trace that does not satisfy its formula,
+   so the prover only ever considers traces consistent with all restrictions.
+   
+   once: a term tagged OnlyOnce(x) may occur at most once on a trace.
+   This makes a rule fire at most once for a given x, turning setup/init steps
+   into singletons: one KA key, one EM key, one checkpoint counter per scope,
+   one enrollment/revocation per credential, one read key per (subscriber,
+   epoch), and so on.
+
+   Eq_holds: whenever a rule records the action Eq(x, y), this forces
+   x = y. It is how a *check* is encoded as a restriction rather than as an
+   equation: a rule emits Eq(...) in its action facts, and only the traces
+   where the two sides are actually are considered. Signature verification relies on this restriction, 
+   Eq(verify(sig, m, vk), true), and so are the ZK-relation checks. */
+restriction once:
+    "All x #i #j. OnlyOnce(x) @ i & OnlyOnce(x) @ j ==> #i = #j"
+
+restriction Eq_holds:
+    "All x y #i. Eq(x, y) @ i ==> x = y"
+
+/* ================================================================
+ * Enrollment.
+ *
+ * The following rules model the two enrollment sub-protocols of the paper:
+ * publisher (write) enrollment, then subscriber (read) enrollment.
+ *
+ * The enrollment of a publisher updates the credential accumulator stroing the set of publishers allowed to write on (sid, eid). 
+ * That accumulator is modelled through the persistent
+ * fact !Enrolled.
+ *
+ * The enrollment of a subscriber generates a per-epoch ReadAuth master key
+ * and issues the subscriber a read credential bound to it (!SubReadKey). 
+ * ================================================================ */
+
+/* The rule KA_IssueWriteCredential mints a publisher's write credential and authorizes its admission. 
+   Differently from the paper this rule fires non-deterministically instead  when KA receives a request from the publisher. 
+   The rule consumes the KA signing key !KAKey(~skKA) and generates a fresh ~cred for the new publisher. 
+   It produces the publisher's credential fact !Credential($P,$sid,$eid,~cred) to record that publisher P has enrolled 
+   in the system with private cred for writing on (sid,eid). Then, it sends on the network the tuple <m_en, sign(m_en,~skKA)>
+   where m_en = <'enroll',$sid,$eid,wid> (wid = h(~cred)) is the the enrollment request for the EM signed with the KA private key. 
+   Note that differently from what we did in the paper this message is sent over the public channel, however, EM will verify the authenticity of 
+   the message using the signature. Finally, it records KA_Issued and KA_AuthEnroll on the trace. */
+rule KA_IssueWriteCredential:
+    let wid  = h(~cred)
+        m_en = <'enroll', $sid, $eid, wid>
+    in
+    [ !KAKey(~skKA)
+    , Fr(~cred)
+    ]
+  --[ KA_Issued($P, $sid, $eid, wid)
+    , KA_AuthEnroll($P, $sid, $eid, wid)
+    ]->
+    [ !Credential($P, $sid, $eid, ~cred)
+    , Out(<m_en, sign(m_en, ~skKA)>)
+    ]
+
+/* The rule EM_Enroll is used by the EM to admit a leaf wid into the accumulator, upon a
+   KA request. The EM receives only the signed tuple m_en = <'enroll',sid,eid,wid> off the network 
+   and takes the KA verification key !KAVk(pkKA) from the state. 
+   It deliberately does NOT consume !Credential: the EM never learns cred or the device identity, only wid = h(cred). 
+   The leaf wid is read straight from the signed message. It records Eq(verify(sig,m_en,pkKA),true), gated by Eq_holds, so
+   the rule fires only if sigma_ka is valid; EM_Enrolled and OnlyOnce ensure each wid is admitted at most once. 
+   The link from an admitted wid back to a KA issuance is re-established by enroll_requires_ka_auth lemma. */
+rule EM_Enroll:
+    let m_en = <'enroll', $sid, $eid, wid>
+    in
+    [ In(<m_en, sig>)
+    , !KAVk(pkKA)
+    ]
+  --[ Eq(verify(sig, m_en, pkKA), true)
+    , EM_Enrolled($sid, $eid, wid)
+    , OnlyOnce(<'emenroll', $sid, $eid, wid>)
+    ]->
+    [ !Enrolled($sid, $eid, wid) ]
+
+/* Below are the rules for Subscriber enrollment: they set up a per-epoch ReadAuth master key and issue the subscriber a read credential bound to it.*/
+
+/* The rule KA_GenerateMasterKey sets up ReadAuth Setup for one epoch.
+   It generates a fresh ~msk and produces two persistent facts: the KA-internal !MasterKey($sid,$eid,~msk), consumed by KA_IssueReadCredential rule 
+   and by the epoch-advance rules, and the publisher-facing !ReadAuthParams($sid,$eid,pp(~msk)), consumed by Pub_ProduceEnvelope rule. 
+   It records MasterKeyGen and OnlyOnce(<'msk',$sid,$eid>) on the trace, so each (sid,eid) has exactly one master key. */
+rule KA_GenerateMasterKey:
+    [ Fr(~msk) ]
+  --[ OnlyOnce(<'msk', $sid, $eid>)
+    , MasterKeyGen($sid, $eid, ~msk)
+    ]->
+    [ !MasterKey($sid, $eid, ~msk)
+    , !ReadAuthParams($sid, $eid, pp(~msk))
+    ]
+
+/* The rule KA_IssueReadCredential captures the subscriber enrollment.
+   It uses the per-epoch master key !MasterKey($sid,$eid,~msk) and produces read credentials for a subscriber $S, represented by the permanent fact 
+   !SubReadKey($S,$sid,$eid,~msk). It also records on the trace the fact KA_IssuedRead to mark that S has read credential
+   per (topic scope, epoch). Since there is no accumulator update to keep the model easy we avoid the EM part. */
+rule KA_IssueReadCredential:
+    [ !MasterKey($sid, $eid, ~msk) ]
+  --[ KA_IssuedRead($S, $sid, $eid, ~msk)
+    , OnlyOnce(<'readkey', $S, $sid, $eid>)
+    ]->
+    [ !SubReadKey($S, $sid, $eid, ~msk) ]
+
+/* Authority separation for enrollment (symbolic facet of G7). The lemma
+   establishes that the EM admits a credential into the accumulator (an
+   EM_Enrolled on sid, eid, wid) only if the KA authorized that exact
+   admission (a KA_AuthEnroll earlier): a compromised EM cannot fabricate an
+   enrollment. It rests on the Eq(verify(...),true) gate in EM_Enroll and
+   EUF-CMA of the signing builtin, since a valid sigma_ka over (sid,eid,wid)
+   can only come from KA_IssueWriteCredential, which emits KA_AuthEnroll. */
+lemma enroll_requires_ka_auth [reuse]:
+    "All sid eid wid #j.
+        EM_Enrolled(sid, eid, wid) @ j
+     ==> Ex P #i. KA_AuthEnroll(P, sid, eid, wid) @ i & i < j"
+
+/* ================================================================
+ * PUBLISHING AND SUBSCRIBING
+ *
+ * A publisher binds the payload, the symmetric key, its credential and the per-epoch pseudonym into a Groth16 proof and emits the
+ * resulting envelope on the wire (Pub_ProduceEnvelope). 
+ * 
+ * A subscriber parses one envelope from the wire, verifies the EM signature on the attached checkpoint, enforces strict checkpoint freshness,
+ * validates the proof (via the restriction PCP_ZK_OK), confirms the envelope's pseudonym is bound to an enrolled credential 
+ * (via the restriction nym_wid_same_cred), checks non-revocation (not_revoked_at_accept), re-checks the post-decryption
+ * binding (d = hpair(k_rec, m_rec)), and advances its local checkpoint counter (Sub_AcceptEnvelope).
+ *
+ * Envelope is the following tuple
+ *     env = <sid, eid, nym, chk, sigChk, ct_auth, c, d, proof>
+ *  where:
+ * - d = hpair(k, m), nym = pnym(cred, eid),
+ * - ct_auth = encaps(pp(msk), k), c = senc(m, k),
+ * - chk = <sid, eid, accRoot, seq>. The envelope exposes nym, not wid:
+ * the accumulator leaf wid = h(cred) stays private and the membership check is delegated to !Enrolled.
+ * ================================================================ */
+
+/* The Gen_CRS rule models the Groth16 trusted setup. It generates a
+   fresh ~crs to produce the persistent fact !CRS(~crs) and publishes
+   it (Out(~crs)) so every principal, including the adversary,
+   can reference it. It records HonestCRS(~crs) and OnlyOnce(<'crs'>)
+   on the trace, so the CRS is generated once and from a trusted source. 
+   */
+rule Gen_CRS:
+    [ Fr(~crs) ]
+  --[ HonestCRS(~crs), OnlyOnce(<'crs'>) ]->
+    [ !CRS(~crs), Out(~crs) ]
+
+/* The Pub_ProduceEnvelope rule models the publisher emitting one protected envelope on the wire. Differently from the paper, where
+   a publisher emits a message in response to an application-level event, this rule fires non-deterministically. 
+
+   It consumes the CRS !CRS(~crs), the publisher's write credential !Credential($P,$sid,$eid,~cred) and the wid-keyed enrollment fact
+   !Enrolled($sid,$eid,wid) matched at wid = h(~cred), the ReadAuth public parameter !ReadAuthParams($sid,$eid,pp_val) where
+   pp_val = pp(~msk), fresh ~k (symmetric key), ~r (proof randomness), ~m (payload), and the latest signed checkpoint read off the wire In(<chk,sigChk>).
+   It produces the envelope env on the network (Out(env)) and a persistent fact !EnvSecret recording (~k,~m) for the reveal rules
+   below to model adversarial compromise of the publisher's witnesses.
+
+   The Groth16 proof is the term
+       zkp(~crs, x, w, ~r) with statement x = <d,$sid,$eid,nym>
+   and witness w = <~m,~k,~cred>. 
+   Remember that the accumulator root and the Merkle path do not appear in x because membership is abstracted by !Enrolled.
+   
+   Checkpoints chk and sigChk are read from the network: the publisher attaches whatever checkpoint it last received from the wire.
+
+   It records ValidZKP(~crs, proof) on the trace (triggers the restriction PCP_ZK_OK, which enforces the R_PCP relation on the
+   proof's statement/witness pair), PubEmit,  and PubEncapsulated. */
+rule Pub_ProduceEnvelope:
+    let wid     = h(~cred)
+        nym     = pnym(~cred, $eid)
+        d       = hpair(~k, ~m)
+        chk     = <$sid, $eid, $accRoot, seq>
+        x       = <d, $sid, $eid, nym>
+        w       = <~m, ~k, ~cred>
+        proof   = zkp(~crs, x, w, ~r)
+        ct_auth = encaps(pp_val, ~k)
+        c       = senc(~m, ~k)
+        env     = <$sid, $eid, nym, chk, sigChk, ct_auth, c, d, proof>
+    in
+    [ !CRS(~crs)
+    , !Credential($P, $sid, $eid, ~cred)
+    , !Enrolled($sid, $eid, wid)
+    , !ReadAuthParams($sid, $eid, pp_val)
+    , Fr(~k)
+    , Fr(~r)
+    , Fr(~m)
+    , In(<chk, sigChk>)
+    ]
+  --[ ValidZKP(~crs, proof)
+    , PubEmit($P, $sid, $eid, nym, d, ~m, seq)
+    , PubEncapsulated($P, $sid, $eid, nym, ~k)
+    ]->
+    [ Out(env)
+    , !EnvSecret($P, $sid, $eid, nym, d, ~k, ~m)
+    ]
+
+/* PCP_ZK_OK is a restriction that check the validity of a proof: every action ValidZKP(crs, proof)
+   recorded on the trace must decompose the proof term into a statement 
+   x = <d, sid, eid, nym> and a witness w = <m, k, cred>
+   that satisfy the following clauses required by the relation:
+       d   = hpair(k, m)        --- the binding digest is a Poseidon hash of (k,m).
+       nym = pnym(cred, eid)    --- the pseudonym binds the publisher's credential to the epoch.
+   The third clause about the accumulator membership wid = h(cred) is delegated to !Enrolled fact and 
+   the nym_wid_same_cred restriction below. 
+   Publishers are not assumed honest: the adversary can invoke ValidZKP with arbitrary terms, but 
+   the restriction filters any trace whose proof term does not decompose into an R_PCP-satisfying (x,w). */
+restriction PCP_ZK_OK:
+    "All crs proof #i.
+        ValidZKP(crs, proof) @ i
+     ==>
+        (Ex d sid eid nym m k cred r.
+            proof = zkp(crs, <d,sid,eid,nym>, <m,k,cred>, r)
+          & d   = hpair(k, m)
+          & nym = pnym(cred, eid))"
+
+/* nym_wid_same_cred is the membership restriction. 
+   This restriction ties the two together by forcing a single underlying credential:
+       LinkNymWid(nym, wid)
+         ==> nym = pnym(cred, eid) & wid = h(cred).
+   In Sub_AcceptEnvelope the same cred is exactly the credential issued at enrollment, so an accepted envelope is re-tied to a
+   specific enrolled publisher even though wid never travels on the wire. */
+restriction nym_wid_same_cred:
+    "All nym wid #i.
+        LinkNymWid(nym, wid) @ i
+     ==> (Ex cred eid. nym = pnym(cred, eid) & wid = h(cred))"
+
+/* The Sub_AcceptEnvelope rule models the subscriber consuming one envelope from the wire and accepting it. 
+   It mirrors the paper's receiving phase: the subscriber parses the envelope, verifies the EM signature 
+   on checkpoint chk, enforces strict checkpoint freshness, validates the proof, confirms the envelope's nym is 
+   linked to an enrolled credential, checks non-revocation, and finally re-checks the post-decryption
+   binding by recomputing Poseidon(k,m) and comparing to d. 
+   ReadAuth decapsulation and AEAD recovery are captured via two pattern matches: ct_auth = encaps(pp(~msk), k_rec) unifies
+   only if the subscriber holds the right ~msk (via !SubReadKey), and c = senc(m_rec, k_rec) recovers the plaintext under the recovered key.
+
+   It consumes the envelope In(env), the CRS !CRS(~crs), the EM public key !EMKey(~skEM), the wid-keyed enrollment fact
+   !Enrolled($sid,$eid,wid), the subscriber's read key !SubReadKey($S,$sid,$eid,~msk), and the subscriber's current
+   freshness counter SubState($S,$sid,%seq_local). 
+   It produces the advanced SubState($S,$sid,%seq).
+
+   It records on the trace:
+   (a) Eq(verify(sigChk, chk, pk(~skEM)), true): regulated by Eq_holds restriction, so the rule fires only if sigChk is a valid EM signature on chk.
+   (b) Eq(d, hpair(k_rec, m_rec)): the post-decryption binding check, fires only if the recovered (k_rec, m_rec) reproduces the envelope-visible digest d.
+   (c) ValidZKP(~crs, proof): triggers PCP_ZK_OK restriction, so the proof must carry an R_PCP-satisfying (x,w).
+   (d) LinkNymWid(nym, wid): triggers nym_wid_same_cred restriction, so the envelope's nym and the enrolled wid share the same credential.
+   (e) StateFlow($S,$sid,%seq_local,%seq): gated by strict_advance restriction, the subscriber's counter advances only to a strictly larger
+       sequence number.
+   (f) NotRevoked($sid,$eid,wid): trigger not_revoked_at_accept restriction, so the publisher's wid was not previously soft-revoked.
+   (g) SubDecapsulated($S,$sid,$eid,wid,k_rec): supports post_join_backward_secrecy lemma.
+   (h) SubDeliver($S,$sid,$eid,nym,wid,k_rec,m_rec,%seq): records the delivered (k_rec, m_rec); consumed by binding_soundness lemma.
+   (i) SubAcceptEnv($S,$sid,$eid,nym,wid,d,%seq): consumed by accept_implies_enrolled, post_soft_rev_no_acceptance, 
+       acceptance_implies_enrollment, and post_hard_rev_forward_secrecy lemmas. */
+rule Sub_AcceptEnvelope:
+    let chk     = <$sid, $eid, $accRoot, %seq>
+        ct_auth = encaps(pp(~msk), k_rec)
+        c       = senc(m_rec, k_rec)
+        proof   = zkp(~crs, <d, $sid, $eid, nym>, wproof, rproof)
+        env     = <$sid, $eid, nym, chk, sigChk, ct_auth, c, d, proof>
+    in
+    [ In(env)
+    , !CRS(~crs)
+    , !EMKey(~skEM)
+    , !Enrolled($sid, $eid, wid)
+    , !SubReadKey($S, $sid, $eid, ~msk)
+    , SubState($S, $sid, %seq_local)
+    ]
+  --[ Eq(verify(sigChk, chk, pk(~skEM)), true)
+    , Eq(d, hpair(k_rec, m_rec))
+    , ValidZKP(~crs, proof)
+    , LinkNymWid(nym, wid)
+    , StateFlow($S, $sid, %seq_local, %seq)
+    , NotRevoked($sid, $eid, wid)
+    , SubDecapsulated($S, $sid, $eid, wid, k_rec)
+    , SubDeliver($S, $sid, $eid, nym, wid, k_rec, m_rec, %seq)
+    , SubAcceptEnv($S, $sid, $eid, nym, wid, d, %seq)
+    ]->
+    [ SubState($S, $sid, %seq) ]
+
+/* not_revoked_at_accept is a restriction implementing the revocation check: every
+   NotRevoked action emitted by Sub_AcceptEnvelope must not be preceded by an EM_Revoked action on the same (sid, eid, wid). */
+restriction not_revoked_at_accept:
+    "All sid eid wid #i.
+        NotRevoked(sid, eid, wid) @ i
+     ==> not (Ex #j. EM_Revoked(sid, eid, wid) @ j & j < i)"
+
+/* This lemma establishes that every accepted envelope was produced by a principal whose credential
+   matches wid = h(cred) for some cred issued by the KA for the same (sid, eid). 
+   we tag it with [reuse] so the acceptance_implies_enrollment below can reuse it. */
+lemma accept_implies_enrolled [reuse]:
+    "All S sid eid nym wid d seq #j.
+        SubAcceptEnv(S, sid, eid, nym, wid, d, seq) @ j
+     ==>
+        Ex P #i. KA_Issued(P, sid, eid, wid) @ i & i < j"
+
+/* Post-soft-revocation non-acceptance lemma: once the EM has revoked the (P, sid, eid, wid) tuple no honest subscriber accepts a later
+   envelope carrying the same wid. Follows directly from the `not_revoked_at_accept` restriction because the NotRevoked action
+   fires at every SubAcceptEnv emission for the same (P, sid, eid, wid). */
+lemma post_soft_rev_no_acceptance [reuse]:
+    "not (Ex sid eid nym wid S d seq #r #a.
+        EM_Revoked(sid, eid, wid) @ r
+      & SubAcceptEnv(S, sid, eid, nym, wid, d, seq) @ a
+      & r < a)"
+
+/* G2 forward secrecy after hard revocation, symbolic facet. The lemma
+   establishes that a subscriber S can accept an envelope at epoch eid only
+   if it was issued a read key for that same epoch eid (a KA_IssuedRead
+   earlier). Since hard revocation rotates to a fresh master key at the
+   epoch boundary, a device revoked before eid is not re-keyed for eid and
+   so cannot open envelopes from eid onward. Dual of
+   post_join_backward_secrecy. */
+lemma post_hard_rev_forward_secrecy:
+    "All S sid eid nym wid d seq #a.
+        SubAcceptEnv(S, sid, eid, nym, wid, d, seq) @ a
+     ==>
+        Ex msk #i. KA_IssuedRead(S, sid, eid, msk) @ i & i < a"
+
+/* The acceptance_implies_enrollment lemma establihses that every accepted envelope was produced by a
+   publisher whose credential was issued AND had not been revoked at the moment the subscriber accepted. */
+lemma acceptance_implies_enrollment:
+    "All S sid eid nym wid d seq #j.
+        SubAcceptEnv(S, sid, eid, nym, wid, d, seq) @ j
+     ==>
+        (Ex P #i.
+            KA_Issued(P, sid, eid, wid) @ i
+          & i < j
+          & not (Ex #r. EM_Revoked(sid, eid, wid) @ r & r < j))"
+
+/* Secrecy of the ReadAuth master key. The msk_secrecy lemma establishes that the
+   per-epoch master key ~msk generated for a scope/epoch (sid, eid) never
+   enters the adversary's knowledge, unless a subscriber that was issued
+   that ~msk is corrupted (a RevealSubReadKey on the same sid, eid, msk). */
+lemma msk_secrecy [reuse]:
+    "All sid eid msk #i.
+        MasterKeyGen(sid, eid, msk) @ i
+      & not (Ex S #r. RevealSubReadKey(S, sid, eid, msk) @ r)
+     ==> not (Ex #k. K(msk) @ k)"
+
+/* Secrecy of the per-message symmetric key. The k_secrecy lemma establishes that a
+   per-envelope key ~k encapsulated by an honest publisher P never enters
+   the adversary's knowledge, unless either P is corrupted (a Reveal(P)) or
+   a subscriber holding the ReadAuth master key of the same scope/epoch is
+   corrupted (a RevealSubReadKey on sid, eid). */
+lemma k_secrecy [reuse]:
+    "All P sid eid nym k #i.
+        PubEncapsulated(P, sid, eid, nym, k) @ i
+      & not (Ex #r. Reveal(P) @ r)
+      & not (Ex S msk #r. RevealSubReadKey(S, sid, eid, msk) @ r)
+     ==> not (Ex #t. K(k) @ t)"
+
+/* The payload_secrecy lemma establishes that the payload m of an envelope emitted by an honest publisher P never
+   enters the adversary's knowledge, unless P is corrupted (a Reveal(P)) or a subscriber authorized to read the same 
+   scope/epoch is corrupted (a RevealSubReadKey on sid, eid).  */
+lemma payload_secrecy:
+    "All P sid eid nym d m seq #i.
+        PubEmit(P, sid, eid, nym, d, m, seq) @ i
+      & not (Ex #r. Reveal(P) @ r)
+      & not (Ex S msk #r. RevealSubReadKey(S, sid, eid, msk) @ r)
+     ==> not (Ex #k. K(m) @ k)"
+
+/* The binding_soundness lemma establishes that every pair (k, m) a honest subscriber delivers traces back to an honest
+   publisher that emitted exactly that payload m bound to the same digest d = hpair(k, m): the adversary cannot make a subscriber
+   accept a (key, message) pair other than the one the publisher committed to. */
+lemma binding_soundness:
+    "All S sid eid nym wid k_rec m_rec seq #a.
+        SubDeliver(S, sid, eid, nym, wid, k_rec, m_rec, seq) @ a
+      & not (Ex Q #r. Reveal(Q) @ r)
+      & not (Ex T msk #r. RevealSubReadKey(T, sid, eid, msk) @ r)
+     ==> (Ex P seq_pub #i.
+             PubEmit(P, sid, eid, nym, hpair(k_rec, m_rec), m_rec, seq_pub) @ i
+           & i < a)"
+
+/* The post_join_backward_secrecy lemma establishes that a subscriber S can decapsulate a key 
+   at epoch eid only if it was issued a read key for that same epoch eid (a KA_IssuedRead earlier).
+   Since each epoch has its own freshly generated master key, a subscriber that joins at eid holds 
+   no key for earlier epochs and so cannot open their ciphertexts. Dual of post_hard_rev_forward_secrecy. */
+lemma post_join_backward_secrecy:
+    "All S sid eid wid k_rec #a.
+        SubDecapsulated(S, sid, eid, wid, k_rec) @ a
+     ==> Ex msk #i. KA_IssuedRead(S, sid, eid, msk) @ i & i < a"
+
+/* ================================================================
+ * SOFT AND HARD REVOCATION --- paper Phase 4.
+ *
+ * Soft revocation evicts a single credential immediately (write side);
+ * hard revocation rotates the epoch and re-keys ReadAuth (read side). Both
+ * are authority-separated: the EM applies a state change only on a KA-signed
+ * request it cannot itself mint.
+ * ================================================================ */
+
+/* --- Soft revocation. --- */
+
+/* The rule KA_SoftRevoke authorizes the soft revocation of a publisher's write credential. 
+   Differently from the paper, where the soft revocation starts upon an operator's revoke(dev,sid) message, 
+   here this rule fires non-deterministically. The let block computes the leaf wid = h(~cred) of the credential to evict and 
+   the eviction request m_sr = <'softrev',$sid,$eid,wid>; the constant tag 'softrev' distinguishes it from the enrollment and 
+   epoch-advance messages. The rule consumes the KA signing key !KAKey(~skKA) and the publisher's credential !Credential($P,$sid,$eid,~cred), 
+   from which it recovers wid. It produces on the network the tuple <m_sr, sign(m_sr,~skKA)>, i.e., the eviction request signed with 
+   the KA private key, which the EM applies only after verifying sigma_ka in EM_SoftRevoke.
+   Finally, it records KA_AuthRevoke($P,$sid,$eid,wid) on the trace (the authorization that softrevoke_requires_ka_auth traces
+   back to), and the OnlyOnce ensures each credential is revoked at most once. */
+rule KA_SoftRevoke:
+    let wid  = h(~cred)
+        m_sr = <'softrev', $sid, $eid, wid>
+    in
+    [ !KAKey(~skKA)
+    , !Credential($P, $sid, $eid, ~cred)
+    ]
+  --[ KA_AuthRevoke($P, $sid, $eid, wid)
+    , OnlyOnce(<'KASoftRevoke', $P, $sid, $eid, ~cred>)
+    ]->
+    [ Out(<m_sr, sign(m_sr, ~skKA)>) ]
+
+/* The rule EM_SoftRevoke performs the eviction of a write credential. The rule consumes the KA-signed request In(<m_sr, sig>) 
+   read off the network, where m_sr = <'softrev', $sid, $eid, wid>, and takes the KA verification key !KAVk(pkKA). 
+   It records the action Eq(verify(sig, m_sr, pkKA), true), controlled by the Eq_holds restriction, so the rule fires only if 
+   sigma_ka is a valid KA signature on m_sr; the OnlyOnce action ensures each wid is revoked at most once. 
+   Finally, it produces the persistent !Revoked($sid,$eid,wid) fact as a record of the eviction,
+   and records EM_Revoked($sid,$eid,wid) on the trace, which the not_revoked_at_accept restriction uses to block any later
+   acceptance of the same wid. */
+rule EM_SoftRevoke:
+    let m_sr = <'softrev', $sid, $eid, wid>
+    in
+    [ In(<m_sr, sig>)
+    , !KAVk(pkKA)
+    ]
+  --[ Eq(verify(sig, m_sr, pkKA), true)
+    , EM_Revoked($sid, $eid, wid)
+    , OnlyOnce(<'SoftRevoke', $sid, $eid, wid>)
+    ]->
+    [ !Revoked($sid, $eid, wid) ]
+
+/* The revocation_requires_issuance lemma establishes that every credential the
+   EM revokes was previously issued by the KA for the same scope/epoch: EM never
+   revokes a wid that was never enrolled.  */
+lemma revocation_requires_issuance [reuse]:
+    "All sid eid wid #j.
+        EM_Revoked(sid, eid, wid) @ j
+     ==> Ex P #i. KA_Issued(P, sid, eid, wid) @ i & i < j"
+
+/* The softrevoke_requires_ka_auth lemma establishes that the EM evicts a credential only if 
+   the KA authorized that exact eviction: a compromised EM cannot fabricate a revocation.  */
+lemma softrevoke_requires_ka_auth [reuse]:
+    "All sid eid wid #j.
+        EM_Revoked(sid, eid, wid) @ j
+     ==> Ex P #i. KA_AuthRevoke(P, sid, eid, wid) @ i & i < j"
+
+/* Hard revocation Epoch advance rotates to a fresh per-epoch ReadAuth master key 
+   and links old and new epoch via the persistent fact !EpochPrec.  */
+
+/* The rule KA_AuthEpochAdvance authorizes hard revocation. This rule fires non-deterministically. 
+   The let block computes msk_commit = h(~msk_new), a one-way commitment to the freshly generated
+   new-epoch master key, and the signed rollover request m_ea = <'epochadv',$sid,msk_commit>; the constant tag 'epochadv'
+   distinguishes it from the enrollment and soft-revocation messages. 
+   The rule consumes the KA signing key !KAKey(~skKA) and the new epoch's master key !MasterKey($sid,$eid_new,~msk_new). 
+   It produces on the network the tuple <m_ea, sign(m_ea,~skKA)>, the rollover request signed with the KA private key, which the EM applies only
+   after verifying sigma_ka in EM_EpochAdvance. Finally, it records KA_AuthEpochAdv($sid,msk_commit) on the trace, and the OnlyOnce ensures each epoch 
+   is advanced at most once. */
+rule KA_AuthEpochAdvance:
+    let msk_commit = h(~msk_new)
+        m_ea       = <'epochadv', $sid, msk_commit>
+    in
+    [ !KAKey(~skKA)
+    , !MasterKey($sid, $eid_new, ~msk_new)
+    ]
+  --[ KA_AuthEpochAdv($sid, msk_commit)
+    , OnlyOnce(<'KAEpochAdv', $sid, $eid_new>)
+    ]->
+    [ Out(<m_ea, sign(m_ea, ~skKA)>) ]
+
+/* The rule EM_EpochAdvance applies the epoch rollover. The rule consumes the KA-signed request In(<m_ea, sig>) read off the network, 
+   where m_ea = <'epochadv',$sid,msk_commit>, the KA verification key !KAVk(pkKA), and the master keys of the old and new epochs 
+   !MasterKey($sid,$eid_old,~msk_old) and !MasterKey($sid,$eid_new,~msk_new); matching the new-epoch key against the commitment msk_commit = h(~msk_new) inside m_ea
+   ties the signed request to the actual new master key. It records the action Eq(verify(sig, m_ea, pkKA), true), gated by the
+   Eq_holds restriction, so the rule fires only if sigma_ka is a valid KA signature on m_ea; the OnlyOnce ensures each (eid_old -> eid_new) advance 
+   happens at most once. Finally, it produces the persistent !EpochPrec($sid,$eid_old,$eid_new) fact linking the two epochs and 
+   records EpochAdvanced($sid,$eid_old,$eid_new) on the trace (the action that epochadvance_requires_ka_auth traces back to). */
+rule EM_EpochAdvance:
+    let msk_commit = h(~msk_new)
+        m_ea       = <'epochadv', $sid, msk_commit>
+    in
+    [ !MasterKey($sid, $eid_old, ~msk_old)
+    , !MasterKey($sid, $eid_new, ~msk_new)
+    , In(<m_ea, sig>)
+    , !KAVk(pkKA)
+    ]
+  --[ Eq(verify(sig, m_ea, pkKA), true)
+    , OnlyOnce(<'advance', $sid, $eid_old, $eid_new>)
+    , EpochAdvanced($sid, $eid_old, $eid_new)
+    ]->
+    [ !EpochPrec($sid, $eid_old, $eid_new) ]
+
+/* The readkey_requires_masterkey lemma establishes that every read key issued
+   to a subscriber for a scope/epoch is bound to a master key generated earlier for that same (sid, eid): 
+   a read key never derives from a master key that was never generated. */
+lemma readkey_requires_masterkey [reuse]:
+    "All S sid eid msk #j.
+        KA_IssuedRead(S, sid, eid, msk) @ j
+     ==> Ex #i. MasterKeyGen(sid, eid, msk) @ i & i < j"
+
+/* The epochadvance_requires_ka_auth lemma establishes that the EM advances an epoch only if the KA authorized 
+   the rollover: a compromised EM cannot advance an epoch on its own.  */
+lemma epochadvance_requires_ka_auth [reuse]:
+    "All sid eo en #j.
+        EpochAdvanced(sid, eo, en) @ j
+     ==> Ex mc #i. KA_AuthEpochAdv(sid, mc) @ i & i < j"
+
+/* ================================================================
+ * REVEAL RULES model adaptive corruption of publishers and subscribers.
+ *
+ * The reveal rules give the adversary an explicit way to corrupt a principal by
+ * choosing, adaptively, to read one of its secret components. 
+ *
+ * Four rules cover threats T4 (publisher compromise) and T5 (subscriber compromise):
+ *     reveal_cred         publisher's long-term write credential ~cred
+ *     reveal_symkey       publisher's per-envelope symmetric key  ~k
+ *     reveal_msg          publisher's per-envelope plaintext      ~m
+ *     reveal_subreadkey   subscriber's ReadAuth master key        ~msk
+ * Each rule consumes a persistent witness-holding fact already
+ * produced by the legitimate rule and emits the corresponding
+ * term on the public network. 
+ *
+ * The three publisher-side rules raise the generic Reveal($P) action,
+ * so the confidentiality lemmas can write "not (Ex #r. Reveal(P) @ r)"
+ * The reveal_subreadkey rule raises its own marker RevealSubReadKey($S, sid, eid, msk). 
+ * ================================================================ */
+
+/* The reveal_cred rule models the compromise of the publisher's
+   long-term write credential. It consumes !Credential($P,$sid,$eid,
+   ~cred) and emits ~cred on the wire (Out(~cred)). Because wid =
+   h(~cred) and nym = pnym(~cred,$eid) are derived by public function
+   symbols, revealing ~cred implicitly exposes them too. It records
+   Reveal($P) and RevealCred($P,$sid,$eid,~cred). */
+rule reveal_cred:
+    [ !Credential($P, $sid, $eid, ~cred) ]
+  --[ Reveal($P)
+    , RevealCred($P, $sid, $eid, ~cred)
+    ]->
+    [ Out(~cred) ]
+
+/* The reveal_symkey rule models the compromise of one envelope's
+   symmetric key. It consumes !EnvSecret($P,$sid,$eid,nym,d,~k,~m)
+   produced by Pub_ProduceEnvelope and emits ~k on the wire. With ~k
+   in adversary knowledge, sdec(c, ~k) on the envelope's AEAD body
+   c = senc(~m, ~k) recovers the plaintext ~m: reveal_symkey is
+   therefore as strong as reveal_msg with respect to the specific
+   envelope it targets.  */
+rule reveal_symkey:
+    [ !EnvSecret($P, $sid, $eid, nym, d, ~k, ~m) ]
+  --[ Reveal($P)
+    , RevealKey($P, $sid, $eid, nym, ~k)
+    ]->
+    [ Out(~k) ]
+
+/* The reveal_msg rule models an application-level leak of one
+   envelope's plaintext. It consumes !EnvSecret($P,$sid,$eid,nym,d,~k,~m) and 
+   emits ~m on the wire directly. It records Reveal($P) and RevealMsg($P,$sid,$eid,nym,~m). */
+rule reveal_msg:
+    [ !EnvSecret($P, $sid, $eid, nym, d, ~k, ~m) ]
+  --[ Reveal($P)
+    , RevealMsg($P, $sid, $eid, nym, ~m)
+    ]->
+    [ Out(~m) ]
+
+/* The reveal_subreadkey rule models the compromise of a subscriber's
+   ReadAuth decryption material. It consumes the persistent !SubReadKey($S,$sid,$eid,~msk) 
+   produced by KA_IssueReadCredential and emits the master key ~msk on the wire. 
+   With ~msk on the adversary's knowledge set, decaps(~msk, ct_auth) recovers ~k for any envelope on
+   (sid, eid), and sdec(c, ~k) then opens the AEAD body. */
+rule reveal_subreadkey:
+    [ !SubReadKey($S, $sid, $eid, ~msk) ]
+  --[ RevealSubReadKey($S, $sid, $eid, ~msk) ]->
+    [ Out(~msk) ]
+
+/* ================================================================
+ * EXECUTABILITY WITNESSES (compile with -D=EXEC).
+ *
+ * The security lemmas are all-traces "event => premises" statements,
+ * vacuously true if SubAcceptEnv is unreachable. The two exists-trace
+ * lemmas below exhibit honest traces in which an acceptance occurs, so
+ * the premises are satisfiable and the lemmas are non-vacuous.
+ *
+ * Restriction exec_one_accept bounds a trace to a single acceptance,
+ * cutting the divergent witness search caused by the SubState self-loop
+ * in Sub_AcceptEnvelope (each acceptance otherwise regresses to a prior
+ * one). A restriction only REMOVES traces, so the witness is a genuine
+ * trace of the unbounded model; being inside #ifdef EXEC, it never
+ * constrains the security lemmas above.
+ *
+ * Reproduce:
+ *   tamarin-prover -D=EXEC --auto-sources \
+ *       --prove=sanity_honest_accept --prove=selective_rejection pcp.spthy
+ * ================================================================ */
+#ifdef EXEC
+restriction exec_one_accept:
+    "All S1 s1 e1 n1 w1 d1 q1 #i S2 s2 e2 n2 w2 d2 q2 #j.
+        SubAcceptEnv(S1, s1, e1, n1, w1, d1, q1) @ i
+      & SubAcceptEnv(S2, s2, e2, n2, w2, d2, q2) @ j
+     ==> #i = #j"
+
+/* The lemma establishes that an honest publish-and-accept trace exists:
+   SubAcceptEnv is reachable, so the all-traces security lemmas above are
+   non-vacuous. */
+lemma sanity_honest_accept: exists-trace
+    "Ex S sid eid nym wid d seq #a.
+        SubAcceptEnv(S, sid, eid, nym, wid, d, seq) @ a"
+
+/* The lemma establishes that the model discriminates between writers:
+   there is a trace in which a leaf wid_rev is soft-revoked while a
+   DISTINCT, non-revoked wid_ok still has its envelope accepted. */
+lemma selective_rejection: exists-trace
+    "Ex sid eid wid_rev wid_ok S nym d seq #r #a.
+        EM_Revoked(sid, eid, wid_rev) @ r
+      & SubAcceptEnv(S, sid, eid, nym, wid_ok, d, seq) @ a
+      & not(wid_rev = wid_ok)"
+#endif
+
+end

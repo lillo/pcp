@@ -1,0 +1,979 @@
+theory PCP
+
+begin
+
+// Function signature and definition of the equational theory E
+
+builtins: natural-numbers
+functions: decaps/2, encaps/2, fst/1, h/1, hpair/2, pair/2, pk/1, pnym/2,
+           pp/1, pubParams/1, sdec/2, senc/2, sign/2, snd/1, true/0, verify/3, zkp/4
+equations:
+    decaps(msk, encaps(pp(msk), k)) = k,
+    fst(<x.1, x.2>) = x.1,
+    pubParams(zkp(crs, x, w, r)) = x,
+    sdec(senc(x.1, x.2), x.2) = x.1,
+    snd(<x.1, x.2>) = x.2,
+    verify(sign(x.1, x.2), x.1, pk(x.2)) = true
+
+restriction strict_advance:
+  "∀ S sid %a %b #i. (StateFlow( S, sid, %a, %b ) @ #i) ⇒ (%a ⊏ %b)"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ S sid %a %b #i. (StateFlow( S, sid, %a, %b ) @ #i) ⇒ (%a ⊏ %b)"
+  */
+
+rule (modulo E) EM_Setup:
+   [ Fr( ~skEM ) ]
+  --[ EMSetup( ), OnlyOnce( 'emsetup' ) ]->
+   [ !EMKey( ~skEM ), Out( pk(~skEM) ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) KA_Setup:
+   [ Fr( ~skKA ) ]
+  --[ KASetup( ), OnlyOnce( 'kasetup' ) ]->
+   [ !KAKey( ~skKA ), !KAVk( pk(~skKA) ), Out( pk(~skKA) ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) EM_InitCounter:
+   [ ] --[ OnlyOnce( <'emctr', $sid> ) ]-> [ EMCtr( $sid, %1 ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) EM_EmitCheckpoint:
+   [ !EMKey( ~skEM ), EMCtr( $sid, %seq ) ]
+  --[ EMEmit( $sid, $eid, $accRoot, %seq ) ]->
+   [
+   Out( <<$sid, $eid, $accRoot, %seq>, 
+         sign(<$sid, $eid, $accRoot, %seq>, ~skEM)>
+   ),
+   EMCtr( $sid, (%seq%+%1) )
+   ]
+
+  // loop breaker: [1]
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Sub_Init:
+   [ ]
+  --[ OnlyOnce( <'SubInit', $S, $sid> ), SubInit( $S, $sid ) ]->
+   [ SubState( $S, $sid, %1 ) ]
+
+  /* has exactly the trivial AC variant */
+
+restriction once:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ x #i #j. ((OnlyOnce( x ) @ #i) ∧ (OnlyOnce( x ) @ #j)) ⇒ (#i = #j)"
+  */
+
+restriction Eq_holds:
+  "∀ x y #i. (Eq( x, y ) @ #i) ⇒ (x = y)"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ x y #i. (Eq( x, y ) @ #i) ⇒ (x = y)"
+  */
+
+rule (modulo E) KA_IssueWriteCredential:
+   [ !KAKey( ~skKA ), Fr( ~cred ) ]
+  --[
+  KA_Issued( $P, $sid, $eid, h(~cred) ),
+  KA_AuthEnroll( $P, $sid, $eid, h(~cred) )
+  ]->
+   [
+   !Credential( $P, $sid, $eid, ~cred ),
+   Out( <<'enroll', $sid, $eid, h(~cred)>, 
+         sign(<'enroll', $sid, $eid, h(~cred)>, ~skKA)>
+   )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) EM_Enroll:
+   [ In( <<'enroll', $sid, $eid, wid>, sig> ), !KAVk( pkKA ) ]
+  --[
+  Eq( verify(sig, <'enroll', $sid, $eid, wid>, pkKA), true ),
+  EM_Enrolled( $sid, $eid, wid ), OnlyOnce( <'emenroll', $sid, $eid, wid> )
+  ]->
+   [ !Enrolled( $sid, $eid, wid ) ]
+
+  /*
+  rule (modulo AC) EM_Enroll:
+     [ In( <<'enroll', $sid, $eid, wid>, sig> ), !KAVk( pkKA ) ]
+    --[
+    Eq( z, true ), EM_Enrolled( $sid, $eid, wid ),
+    OnlyOnce( <'emenroll', $sid, $eid, wid> )
+    ]->
+     [ !Enrolled( $sid, $eid, wid ) ]
+    variants (modulo AC)
+    1. $eid  = $eid.13
+       $sid  = $sid.14
+       pkKA  = pkKA.15
+       sig   = sig.16
+       wid   = wid.17
+       z     = verify(sig.16, <'enroll', $sid.14, $eid.13, wid.17>, pkKA.15)
+    
+    2. $eid  = $eid.19
+       $sid  = $sid.20
+       pkKA  = pk(x.36)
+       sig   = sign(<'enroll', $sid.20, $eid.19, wid.23>, x.36)
+       wid   = wid.23
+       z     = true
+  */
+
+rule (modulo E) KA_GenerateMasterKey:
+   [ Fr( ~msk ) ]
+  --[ OnlyOnce( <'msk', $sid, $eid> ), MasterKeyGen( $sid, $eid, ~msk ) ]->
+   [ !MasterKey( $sid, $eid, ~msk ), !ReadAuthParams( $sid, $eid, pp(~msk) )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) KA_IssueReadCredential:
+   [ !MasterKey( $sid, $eid, ~msk ) ]
+  --[
+  KA_IssuedRead( $S, $sid, $eid, ~msk ),
+  OnlyOnce( <'readkey', $S, $sid, $eid> )
+  ]->
+   [ !SubReadKey( $S, $sid, $eid, ~msk ) ]
+
+  /* has exactly the trivial AC variant */
+
+lemma enroll_requires_ka_auth [reuse]:
+  all-traces
+  "∀ sid eid wid #j.
+    (EM_Enrolled( sid, eid, wid ) @ #j) ⇒
+    (∃ P #i. (KA_AuthEnroll( P, sid, eid, wid ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eid wid #j.
+  (EM_Enrolled( sid, eid, wid ) @ #j)
+ ∧
+  ∀ P #i. (KA_AuthEnroll( P, sid, eid, wid ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !KAVk( pk(x) ) ▶₁ #j )
+  case KA_Setup
+  solve( !KU( sign(<'enroll', $sid, $eid, wid>, ~skKA) ) @ #vk.8 )
+    case KA_IssueWriteCredential
+    by contradiction /* from formulas */
+  next
+    case c_sign
+    by solve( !KU( ~skKA ) @ #vk.9 )
+  qed
+qed
+
+rule (modulo E) Gen_CRS:
+   [ Fr( ~crs ) ]
+  --[ HonestCRS( ~crs ), OnlyOnce( 'crs' ) ]->
+   [ !CRS( ~crs ), Out( ~crs ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) Pub_ProduceEnvelope:
+   [
+   !CRS( ~crs ), !Credential( $P, $sid, $eid, ~cred ),
+   !Enrolled( $sid, $eid, h(~cred) ), !ReadAuthParams( $sid, $eid, pp_val ),
+   Fr( ~k ), Fr( ~r ), Fr( ~m ), In( <<$sid, $eid, $accRoot, seq>, sigChk> )
+   ]
+  --[
+  ValidZKP( ~crs,
+            zkp(~crs, <hpair(~k, ~m), $sid, $eid, pnym(~cred, $eid)>,
+                <~m, ~k, ~cred>, ~r)
+  ),
+  PubEmit( $P, $sid, $eid, pnym(~cred, $eid), hpair(~k, ~m), ~m, seq ),
+  PubEncapsulated( $P, $sid, $eid, pnym(~cred, $eid), ~k )
+  ]->
+   [
+   Out( <$sid, $eid, pnym(~cred, $eid), <$sid, $eid, $accRoot, seq>, 
+         sigChk, encaps(pp_val, ~k), senc(~m, ~k), hpair(~k, ~m), 
+         zkp(~crs, <hpair(~k, ~m), $sid, $eid, pnym(~cred, $eid)>,
+             <~m, ~k, ~cred>, ~r)
+        >
+   ),
+   !EnvSecret( $P, $sid, $eid, pnym(~cred, $eid), hpair(~k, ~m), ~k, ~m )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+restriction PCP_ZK_OK:
+  "∀ crs proof #i.
+    (ValidZKP( crs, proof ) @ #i) ⇒
+    (∃ d sid eid nym m k cred r.
+      ((proof = zkp(crs, <d, sid, eid, nym>, <m, k, cred>, r)) ∧
+       (d = hpair(k, m))) ∧
+      (nym = pnym(cred, eid)))"
+
+  /*
+  expanded formula:
+  "∀ crs proof #i.
+    (ValidZKP( crs, proof ) @ #i) ⇒
+    (∃ d sid eid nym m k cred r.
+      ((proof = zkp(crs, <d, sid, eid, nym>, <m, k, cred>, r)) ∧
+       (d = hpair(k, m))) ∧
+      (nym = pnym(cred, eid)))"
+  */
+
+restriction nym_wid_same_cred:
+  "∀ nym wid #i.
+    (LinkNymWid( nym, wid ) @ #i) ⇒
+    (∃ cred eid. (nym = pnym(cred, eid)) ∧ (wid = h(cred)))"
+
+  /*
+  expanded formula:
+  "∀ nym wid #i.
+    (LinkNymWid( nym, wid ) @ #i) ⇒
+    (∃ cred eid. (nym = pnym(cred, eid)) ∧ (wid = h(cred)))"
+  */
+
+rule (modulo E) Sub_AcceptEnvelope:
+   [
+   In( <$sid, $eid, nym, <$sid, $eid, $accRoot, %seq>, sigChk, 
+        encaps(pp(~msk), k_rec), senc(m_rec, k_rec), d, 
+        zkp(~crs, <d, $sid, $eid, nym>, wproof, rproof)>
+   ),
+   !CRS( ~crs ), !EMKey( ~skEM ), !Enrolled( $sid, $eid, wid ),
+   !SubReadKey( $S, $sid, $eid, ~msk ), SubState( $S, $sid, %seq_local )
+   ]
+  --[
+  Eq( verify(sigChk, <$sid, $eid, $accRoot, %seq>, pk(~skEM)), true ),
+  Eq( d, hpair(k_rec, m_rec) ),
+  ValidZKP( ~crs, zkp(~crs, <d, $sid, $eid, nym>, wproof, rproof) ),
+  LinkNymWid( nym, wid ), StateFlow( $S, $sid, %seq_local, %seq ),
+  NotRevoked( $sid, $eid, wid ),
+  SubDecapsulated( $S, $sid, $eid, wid, k_rec ),
+  SubDeliver( $S, $sid, $eid, nym, wid, k_rec, m_rec, %seq ),
+  SubAcceptEnv( $S, $sid, $eid, nym, wid, d, %seq )
+  ]->
+   [ SubState( $S, $sid, %seq ) ]
+
+  // loop breaker: [5]
+  /*
+  rule (modulo AC) Sub_AcceptEnvelope:
+     [
+     In( <$sid, $eid, nym, <$sid, $eid, $accRoot, %seq>, sigChk, 
+          encaps(pp(~msk), k_rec), senc(m_rec, k_rec), d, 
+          zkp(~crs, <d, $sid, $eid, nym>, wproof, rproof)>
+     ),
+     !CRS( ~crs ), !EMKey( ~skEM ), !Enrolled( $sid, $eid, wid ),
+     !SubReadKey( $S, $sid, $eid, ~msk ), SubState( $S, $sid, %seq_local )
+     ]
+    --[
+    Eq( z, true ), Eq( d, hpair(k_rec, m_rec) ),
+    ValidZKP( ~crs, zkp(~crs, <d, $sid, $eid, nym>, wproof, rproof) ),
+    LinkNymWid( nym, wid ), StateFlow( $S, $sid, %seq_local, %seq ),
+    NotRevoked( $sid, $eid, wid ),
+    SubDecapsulated( $S, $sid, $eid, wid, k_rec ),
+    SubDeliver( $S, $sid, $eid, nym, wid, k_rec, m_rec, %seq ),
+    SubAcceptEnv( $S, $sid, $eid, nym, wid, d, %seq )
+    ]->
+     [ SubState( $S, $sid, %seq ) ]
+    variants (modulo AC)
+    1. $accRoot
+             = $accRoot.19
+       $eid  = $eid.19
+       $sid  = $sid.19
+       ~skEM = ~skEM.19
+       sigChk
+             = sigChk.19
+       z     = verify(sigChk.19, <$sid.19, $eid.19, $accRoot.19, %seq.19>,
+                      pk(~skEM.19))
+       %seq  = %seq.19
+    
+    2. $accRoot
+             = $x.19
+       $eid  = $x.20
+       $sid  = $x.21
+       ~skEM = ~x.24
+       sigChk
+             = sign(<$x.21, $x.20, $x.19, %x.30>, ~x.24)
+       z     = true
+       %seq  = %x.30
+    // loop breaker: [5]
+  */
+
+restriction not_revoked_at_accept:
+  "∀ sid eid wid #i.
+    (NotRevoked( sid, eid, wid ) @ #i) ⇒
+    (¬(∃ #j. (EM_Revoked( sid, eid, wid ) @ #j) ∧ (#j < #i)))"
+  // safety formula
+
+  /*
+  expanded formula:
+  "∀ sid eid wid #i.
+    (NotRevoked( sid, eid, wid ) @ #i) ⇒
+    (¬(∃ #j. (EM_Revoked( sid, eid, wid ) @ #j) ∧ (#j < #i)))"
+  */
+
+lemma accept_implies_enrolled [reuse]:
+  all-traces
+  "∀ S sid eid nym wid d seq #j.
+    (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #j) ⇒
+    (∃ P #i. (KA_Issued( P, sid, eid, wid ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid nym wid d seq #j.
+  (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #j)
+ ∧
+  ∀ P #i. (KA_Issued( P, sid, eid, wid ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !CRS( ~crs ) ▶₁ #j )
+  case Gen_CRS
+  solve( !EMKey( ~skEM ) ▶₂ #j )
+    case EM_Setup
+    solve( !Enrolled( $sid, $eid, h(cred) ) ▶₃ #j )
+      case EM_Enroll
+      by contradiction /* from formulas */
+    qed
+  qed
+qed
+
+lemma post_soft_rev_no_acceptance [reuse]:
+  all-traces
+  "¬(∃ sid eid nym wid S d seq #r #a.
+      ((EM_Revoked( sid, eid, wid ) @ #r) ∧
+       (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #a)) ∧
+      (#r < #a))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eid nym wid S d seq #r #a.
+  (EM_Revoked( sid, eid, wid ) @ #r) ∧
+  (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #a)
+ ∧
+  #r < #a"
+*/
+simplify
+by contradiction /* from formulas */
+
+lemma post_hard_rev_forward_secrecy:
+  all-traces
+  "∀ S sid eid nym wid d seq #a.
+    (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #a) ⇒
+    (∃ msk #i. (KA_IssuedRead( S, sid, eid, msk ) @ #i) ∧ (#i < #a))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid nym wid d seq #a.
+  (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #a)
+ ∧
+  ∀ msk #i. (KA_IssuedRead( S, sid, eid, msk ) @ #i) ⇒ ¬(#i < #a)"
+*/
+simplify
+solve( !CRS( ~crs ) ▶₁ #a )
+  case Gen_CRS
+  solve( !EMKey( ~skEM ) ▶₂ #a )
+    case EM_Setup
+    solve( !Enrolled( $sid, $eid, h(~cred) ) ▶₃ #a )
+      case EM_Enroll
+      solve( !SubReadKey( $S, $sid, $eid, ~msk ) ▶₄ #a )
+        case KA_IssueReadCredential
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+qed
+
+lemma acceptance_implies_enrollment:
+  all-traces
+  "∀ S sid eid nym wid d seq #j.
+    (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #j) ⇒
+    (∃ P #i.
+      ((KA_Issued( P, sid, eid, wid ) @ #i) ∧ (#i < #j)) ∧
+      (¬(∃ #r. (EM_Revoked( sid, eid, wid ) @ #r) ∧ (#r < #j))))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid nym wid d seq #j.
+  (SubAcceptEnv( S, sid, eid, nym, wid, d, seq ) @ #j)
+ ∧
+  ∀ P #i.
+   (KA_Issued( P, sid, eid, wid ) @ #i)
+  ⇒
+   ((¬(#i < #j)) ∨ (∃ #r. (EM_Revoked( sid, eid, wid ) @ #r) ∧ #r < #j))"
+*/
+simplify
+by contradiction /* from formulas */
+
+lemma msk_secrecy [reuse]:
+  all-traces
+  "∀ sid eid msk #i.
+    ((MasterKeyGen( sid, eid, msk ) @ #i) ∧
+     (¬(∃ S #r. RevealSubReadKey( S, sid, eid, msk ) @ #r))) ⇒
+    (¬(∃ #k. K( msk ) @ #k))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eid msk #i.
+  (MasterKeyGen( sid, eid, msk ) @ #i)
+ ∧
+  (∀ S #r. (RevealSubReadKey( S, sid, eid, msk ) @ #r) ⇒ ⊥) ∧
+  (∃ #k. (K( msk ) @ #k))"
+*/
+simplify
+solve( !KU( ~msk ) @ #vk )
+  case reveal_subreadkey
+  by contradiction /* from formulas */
+qed
+
+lemma k_secrecy [reuse]:
+  all-traces
+  "∀ P sid eid nym k #i.
+    (((PubEncapsulated( P, sid, eid, nym, k ) @ #i) ∧
+      (¬(∃ #r. Reveal( P ) @ #r))) ∧
+     (¬(∃ S msk #r. RevealSubReadKey( S, sid, eid, msk ) @ #r))) ⇒
+    (¬(∃ #t. K( k ) @ #t))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ P sid eid nym k #i.
+  (PubEncapsulated( P, sid, eid, nym, k ) @ #i)
+ ∧
+  (∀ #r. (Reveal( P ) @ #r) ⇒ ⊥) ∧
+  (∀ S msk #r. (RevealSubReadKey( S, sid, eid, msk ) @ #r) ⇒ ⊥) ∧
+  (∃ #t. (K( k ) @ #t))"
+*/
+simplify
+solve( !CRS( ~crs ) ▶₀ #i )
+  case Gen_CRS
+  solve( !Credential( $P, $sid, $eid, ~cred ) ▶₁ #i )
+    case KA_IssueWriteCredential
+    solve( !Enrolled( $sid, $eid, h(~cred) ) ▶₂ #i )
+      case EM_Enroll
+      solve( !ReadAuthParams( $sid, $eid, pp_val ) ▶₃ #i )
+        case KA_GenerateMasterKey
+        solve( (∃ S #r. (RevealSubReadKey( S, $sid, $eid, ~msk ) @ #r))  ∥
+               (∀ #k. (K( ~msk ) @ #k) ⇒ ⊥) )
+          case case_1
+          by contradiction /* from formulas */
+        next
+          case case_2
+          solve( !KU( ~k ) @ #vk.13 )
+            case Pub_ProduceEnvelope
+            solve( !KU( ~msk ) @ #vk.17 )
+              case reveal_subreadkey
+              by contradiction /* from formulas */
+            qed
+          next
+            case reveal_symkey
+            by contradiction /* from formulas */
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma payload_secrecy:
+  all-traces
+  "∀ P sid eid nym d m seq #i.
+    (((PubEmit( P, sid, eid, nym, d, m, seq ) @ #i) ∧
+      (¬(∃ #r. Reveal( P ) @ #r))) ∧
+     (¬(∃ S msk #r. RevealSubReadKey( S, sid, eid, msk ) @ #r))) ⇒
+    (¬(∃ #k. K( m ) @ #k))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ P sid eid nym d m seq #i.
+  (PubEmit( P, sid, eid, nym, d, m, seq ) @ #i)
+ ∧
+  (∀ #r. (Reveal( P ) @ #r) ⇒ ⊥) ∧
+  (∀ S msk #r. (RevealSubReadKey( S, sid, eid, msk ) @ #r) ⇒ ⊥) ∧
+  (∃ #k. (K( m ) @ #k))"
+*/
+simplify
+solve( (∃ #r. (Reveal( $P ) @ #r))  ∥
+       (∃ S msk #r. (RevealSubReadKey( S, $sid, $eid, msk ) @ #r))  ∥
+       (∀ #t. (K( ~k ) @ #t) ⇒ ⊥) )
+  case case_1
+  by contradiction /* from formulas */
+next
+  case case_2
+  by contradiction /* from formulas */
+next
+  case case_3
+  solve( !CRS( ~crs ) ▶₀ #i )
+    case Gen_CRS
+    solve( !Credential( $P, $sid, $eid, ~cred ) ▶₁ #i )
+      case KA_IssueWriteCredential
+      solve( !Enrolled( $sid, $eid, h(~cred) ) ▶₂ #i )
+        case EM_Enroll
+        solve( !ReadAuthParams( $sid, $eid, pp_val ) ▶₃ #i )
+          case KA_GenerateMasterKey
+          solve( (∃ S #r. (RevealSubReadKey( S, $sid, $eid, ~msk ) @ #r))  ∥
+                 (∀ #k. (K( ~msk ) @ #k) ⇒ ⊥) )
+            case case_1
+            by contradiction /* from formulas */
+          next
+            case case_2
+            solve( !KU( ~m ) @ #vk.13 )
+              case Pub_ProduceEnvelope
+              solve( !KU( ~k ) @ #vk.17 )
+                case Pub_ProduceEnvelope
+                solve( !KU( ~msk ) @ #vk.18 )
+                  case reveal_subreadkey
+                  by contradiction /* from formulas */
+                qed
+              next
+                case reveal_symkey
+                by contradiction /* from formulas */
+              qed
+            next
+              case reveal_msg
+              by contradiction /* from formulas */
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma binding_soundness:
+  all-traces
+  "∀ S sid eid nym wid k_rec m_rec seq #a.
+    (((SubDeliver( S, sid, eid, nym, wid, k_rec, m_rec, seq ) @ #a) ∧
+      (¬(∃ Q #r. Reveal( Q ) @ #r))) ∧
+     (¬(∃ T msk #r. RevealSubReadKey( T, sid, eid, msk ) @ #r))) ⇒
+    (∃ P seq_pub #i.
+      (PubEmit( P, sid, eid, nym, hpair(k_rec, m_rec), m_rec, seq_pub ) @ #i) ∧
+      (#i < #a))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid nym wid k_rec m_rec seq #a.
+  (SubDeliver( S, sid, eid, nym, wid, k_rec, m_rec, seq ) @ #a)
+ ∧
+  (∀ Q #r. (Reveal( Q ) @ #r) ⇒ ⊥) ∧
+  (∀ T msk #r. (RevealSubReadKey( T, sid, eid, msk ) @ #r) ⇒ ⊥) ∧
+  (∀ P seq_pub #i.
+    (PubEmit( P, sid, eid, nym, hpair(k_rec, m_rec), m_rec, seq_pub ) @ #i)
+   ⇒
+    ¬(#i < #a))"
+*/
+simplify
+solve( !CRS( ~crs ) ▶₁ #a )
+  case Gen_CRS
+  solve( !EMKey( ~skEM ) ▶₂ #a )
+    case EM_Setup
+    solve( !Enrolled( $sid, $eid, h(~cred) ) ▶₃ #a )
+      case EM_Enroll
+      solve( !SubReadKey( $S, $sid, $eid, ~msk ) ▶₄ #a )
+        case KA_IssueReadCredential
+        solve( (∃ S #r. (RevealSubReadKey( S, $sid, $eid, ~msk ) @ #r))  ∥
+               (∀ #k. (K( ~msk ) @ #k) ⇒ ⊥) )
+          case case_1
+          by contradiction /* from formulas */
+        next
+          case case_2
+          solve( !KAKey( ~skKA ) ▶₀ #i )
+            case KA_Setup
+            solve( !KU( sign(<$sid, $eid, $accRoot, %seq>, ~skEM) ) @ #vk.17 )
+              case EM_EmitCheckpoint
+              solve( !KU( encaps(pp(~msk), k_rec) ) @ #vk.19 )
+                case Pub_ProduceEnvelope
+                solve( (∃ #r. (Reveal( $P.1 ) @ #r))  ∥
+                       (∃ S msk #r. (RevealSubReadKey( S, $sid, $eid, msk ) @ #r))  ∥
+                       (∀ #t. (K( ~k ) @ #t) ⇒ ⊥) )
+                  case case_1
+                  by contradiction /* from formulas */
+                next
+                  case case_2
+                  by contradiction /* from formulas */
+                next
+                  case case_3
+                  solve( !KU( senc(m_rec, ~k) ) @ #vk.27 )
+                    case Pub_ProduceEnvelope
+                    solve( !KU( zkp(~crs, <hpair(~k, ~m), $sid, $eid, pnym(~cred, $eid)>,
+                                    <~m, ~k, ~cred>, rproof)
+                           ) @ #vk.31 )
+                      case Pub_ProduceEnvelope
+                      by contradiction /* from formulas */
+                    next
+                      case c_zkp
+                      solve( !KU( ~m ) @ #vk.47 )
+                        case Pub_ProduceEnvelope
+                        solve( !KU( ~k ) @ #vk.49 )
+                          case Pub_ProduceEnvelope
+                          solve( !KU( ~cred ) @ #vk.50 )
+                            case reveal_cred
+                            by contradiction /* from formulas */
+                          qed
+                        next
+                          case reveal_symkey
+                          by contradiction /* from formulas */
+                        qed
+                      next
+                        case reveal_msg
+                        by contradiction /* from formulas */
+                      qed
+                    qed
+                  next
+                    case c_senc
+                    solve( !KU( ~k ) @ #vk.42 )
+                      case Pub_ProduceEnvelope
+                      solve( !KU( ~msk ) @ #vk.43 )
+                        case reveal_subreadkey
+                        by contradiction /* from formulas */
+                      qed
+                    next
+                      case reveal_symkey
+                      by contradiction /* from formulas */
+                    qed
+                  qed
+                qed
+              next
+                case c_encaps
+                solve( !KU( pp(~msk) ) @ #vk.28 )
+                  case c_pp
+                  solve( !KU( ~msk ) @ #vk.30 )
+                    case reveal_subreadkey
+                    by contradiction /* from formulas */
+                  qed
+                qed
+              qed
+            next
+              case c_sign
+              by solve( !KU( ~skEM ) @ #vk.28 )
+            qed
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+lemma post_join_backward_secrecy:
+  all-traces
+  "∀ S sid eid wid k_rec #a.
+    (SubDecapsulated( S, sid, eid, wid, k_rec ) @ #a) ⇒
+    (∃ msk #i. (KA_IssuedRead( S, sid, eid, msk ) @ #i) ∧ (#i < #a))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid wid k_rec #a.
+  (SubDecapsulated( S, sid, eid, wid, k_rec ) @ #a)
+ ∧
+  ∀ msk #i. (KA_IssuedRead( S, sid, eid, msk ) @ #i) ⇒ ¬(#i < #a)"
+*/
+simplify
+solve( !CRS( ~crs ) ▶₁ #a )
+  case Gen_CRS
+  solve( !EMKey( ~skEM ) ▶₂ #a )
+    case EM_Setup
+    solve( !Enrolled( $sid, $eid, h(~cred) ) ▶₃ #a )
+      case EM_Enroll
+      solve( !SubReadKey( $S, $sid, $eid, ~msk ) ▶₄ #a )
+        case KA_IssueReadCredential
+        by contradiction /* from formulas */
+      qed
+    qed
+  qed
+qed
+
+rule (modulo E) KA_SoftRevoke:
+   [ !KAKey( ~skKA ), !Credential( $P, $sid, $eid, ~cred ) ]
+  --[
+  KA_AuthRevoke( $P, $sid, $eid, h(~cred) ),
+  OnlyOnce( <'KASoftRevoke', $P, $sid, $eid, ~cred> )
+  ]->
+   [
+   Out( <<'softrev', $sid, $eid, h(~cred)>, 
+         sign(<'softrev', $sid, $eid, h(~cred)>, ~skKA)>
+   )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) EM_SoftRevoke:
+   [ In( <<'softrev', $sid, $eid, wid>, sig> ), !KAVk( pkKA ) ]
+  --[
+  Eq( verify(sig, <'softrev', $sid, $eid, wid>, pkKA), true ),
+  EM_Revoked( $sid, $eid, wid ),
+  OnlyOnce( <'SoftRevoke', $sid, $eid, wid> )
+  ]->
+   [ !Revoked( $sid, $eid, wid ) ]
+
+  /*
+  rule (modulo AC) EM_SoftRevoke:
+     [ In( <<'softrev', $sid, $eid, wid>, sig> ), !KAVk( pkKA ) ]
+    --[
+    Eq( z, true ), EM_Revoked( $sid, $eid, wid ),
+    OnlyOnce( <'SoftRevoke', $sid, $eid, wid> )
+    ]->
+     [ !Revoked( $sid, $eid, wid ) ]
+    variants (modulo AC)
+    1. $eid  = $eid.13
+       $sid  = $sid.14
+       pkKA  = pkKA.15
+       sig   = sig.16
+       wid   = wid.17
+       z     = verify(sig.16, <'softrev', $sid.14, $eid.13, wid.17>, pkKA.15)
+    
+    2. $eid  = $eid.19
+       $sid  = $sid.20
+       pkKA  = pk(x.36)
+       sig   = sign(<'softrev', $sid.20, $eid.19, wid.23>, x.36)
+       wid   = wid.23
+       z     = true
+  */
+
+lemma revocation_requires_issuance [reuse]:
+  all-traces
+  "∀ sid eid wid #j.
+    (EM_Revoked( sid, eid, wid ) @ #j) ⇒
+    (∃ P #i. (KA_Issued( P, sid, eid, wid ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eid wid #j.
+  (EM_Revoked( sid, eid, wid ) @ #j)
+ ∧
+  ∀ P #i. (KA_Issued( P, sid, eid, wid ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !KAVk( pk(x) ) ▶₁ #j )
+  case KA_Setup
+  solve( !KU( sign(<'softrev', $sid, $eid, wid>, ~skKA) ) @ #vk.8 )
+    case KA_SoftRevoke
+    by contradiction /* from formulas */
+  next
+    case c_sign
+    by solve( !KU( ~skKA ) @ #vk.9 )
+  qed
+qed
+
+lemma softrevoke_requires_ka_auth [reuse]:
+  all-traces
+  "∀ sid eid wid #j.
+    (EM_Revoked( sid, eid, wid ) @ #j) ⇒
+    (∃ P #i. (KA_AuthRevoke( P, sid, eid, wid ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eid wid #j.
+  (EM_Revoked( sid, eid, wid ) @ #j)
+ ∧
+  ∀ P #i. (KA_AuthRevoke( P, sid, eid, wid ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !KAVk( pk(x) ) ▶₁ #j )
+  case KA_Setup
+  solve( !KAKey( ~skKA ) ▶₀ #i )
+    case KA_Setup
+    solve( !KU( sign(<'softrev', $sid, $eid, h(~cred)>, ~skKA) ) @ #vk.8 )
+      case KA_SoftRevoke
+      by contradiction /* from formulas */
+    next
+      case c_sign
+      by solve( !KU( ~skKA ) @ #vk.9 )
+    qed
+  qed
+qed
+
+rule (modulo E) KA_AuthEpochAdvance:
+   [ !KAKey( ~skKA ), !MasterKey( $sid, $eid_new, ~msk_new ) ]
+  --[
+  KA_AuthEpochAdv( $sid, h(~msk_new) ),
+  OnlyOnce( <'KAEpochAdv', $sid, $eid_new> )
+  ]->
+   [
+   Out( <<'epochadv', $sid, h(~msk_new)>, 
+         sign(<'epochadv', $sid, h(~msk_new)>, ~skKA)>
+   )
+   ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) EM_EpochAdvance:
+   [
+   !MasterKey( $sid, $eid_old, ~msk_old ),
+   !MasterKey( $sid, $eid_new, ~msk_new ),
+   In( <<'epochadv', $sid, h(~msk_new)>, sig> ), !KAVk( pkKA )
+   ]
+  --[
+  Eq( verify(sig, <'epochadv', $sid, h(~msk_new)>, pkKA), true ),
+  OnlyOnce( <'advance', $sid, $eid_old, $eid_new> ),
+  EpochAdvanced( $sid, $eid_old, $eid_new )
+  ]->
+   [ !EpochPrec( $sid, $eid_old, $eid_new ) ]
+
+  /*
+  rule (modulo AC) EM_EpochAdvance:
+     [
+     !MasterKey( $sid, $eid_old, ~msk_old ),
+     !MasterKey( $sid, $eid_new, ~msk_new ),
+     In( <<'epochadv', $sid, h(~msk_new)>, sig> ), !KAVk( pkKA )
+     ]
+    --[
+    Eq( z, true ), OnlyOnce( <'advance', $sid, $eid_old, $eid_new> ),
+    EpochAdvanced( $sid, $eid_old, $eid_new )
+    ]->
+     [ !EpochPrec( $sid, $eid_old, $eid_new ) ]
+    variants (modulo AC)
+    1. $sid  = $sid.15
+       ~msk_new
+             = ~msk_new.16
+       pkKA  = pkKA.18
+       sig   = sig.19
+       z     = verify(sig.19, <'epochadv', $sid.15, h(~msk_new.16)>, pkKA.18)
+    
+    2. $sid  = $sid.22
+       ~msk_new
+             = ~msk_new.23
+       pkKA  = pk(x.40)
+       sig   = sign(<'epochadv', $sid.22, h(~msk_new.23)>, x.40)
+       z     = true
+  */
+
+lemma readkey_requires_masterkey [reuse]:
+  all-traces
+  "∀ S sid eid msk #j.
+    (KA_IssuedRead( S, sid, eid, msk ) @ #j) ⇒
+    (∃ #i. (MasterKeyGen( sid, eid, msk ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ S sid eid msk #j.
+  (KA_IssuedRead( S, sid, eid, msk ) @ #j)
+ ∧
+  ∀ #i. (MasterKeyGen( sid, eid, msk ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !MasterKey( $sid, $eid, ~msk ) ▶₀ #j )
+  case KA_GenerateMasterKey
+  by contradiction /* from formulas */
+qed
+
+lemma epochadvance_requires_ka_auth [reuse]:
+  all-traces
+  "∀ sid eo en #j.
+    (EpochAdvanced( sid, eo, en ) @ #j) ⇒
+    (∃ mc #i. (KA_AuthEpochAdv( sid, mc ) @ #i) ∧ (#i < #j))"
+/*
+guarded formula characterizing all counter-examples:
+"∃ sid eo en #j.
+  (EpochAdvanced( sid, eo, en ) @ #j)
+ ∧
+  ∀ mc #i. (KA_AuthEpochAdv( sid, mc ) @ #i) ⇒ ¬(#i < #j)"
+*/
+simplify
+solve( !MasterKey( $sid, $eid_old, ~msk_old ) ▶₀ #j )
+  case KA_GenerateMasterKey
+  solve( (∃ S #r.
+           (RevealSubReadKey( S, $sid, $eid_old, ~msk_old ) @ #r))  ∥
+         (∀ #k. (K( ~msk_old ) @ #k) ⇒ ⊥) )
+    case case_1
+    solve( !MasterKey( $sid, $eid_new, ~msk_new ) ▶₁ #j )
+      case KA_GenerateMasterKey
+      solve( (∃ S #r.
+               (RevealSubReadKey( S, $sid, $eid_new, ~msk_new ) @ #r))  ∥
+             (∀ #k. (K( ~msk_new ) @ #k) ⇒ ⊥) )
+        case case_1
+        solve( !KAVk( pk(x) ) ▶₃ #j )
+          case KA_Setup
+          solve( !SubReadKey( $S, $sid, $eid_old, ~msk_old ) ▶₀ #r )
+            case KA_IssueReadCredential
+            solve( !SubReadKey( $S.1, $sid, $eid_new, ~msk_new ) ▶₀ #r.1 )
+              case KA_IssueReadCredential
+              solve( !KU( sign(<'epochadv', $sid, h(~msk_new)>, ~skKA) ) @ #vk.6 )
+                case KA_AuthEpochAdvance
+                by contradiction /* from formulas */
+              next
+                case c_sign
+                by solve( !KU( ~skKA ) @ #vk.7 )
+              qed
+            qed
+          qed
+        qed
+      next
+        case case_2
+        solve( !KAVk( pk(x) ) ▶₃ #j )
+          case KA_Setup
+          solve( !SubReadKey( $S, $sid, $eid_old, ~msk_old ) ▶₀ #r )
+            case KA_IssueReadCredential
+            solve( !KU( sign(<'epochadv', $sid, h(~msk_new)>, ~skKA) ) @ #vk.6 )
+              case KA_AuthEpochAdvance
+              by contradiction /* from formulas */
+            next
+              case c_sign
+              by solve( !KU( ~skKA ) @ #vk.7 )
+            qed
+          qed
+        qed
+      qed
+    qed
+  next
+    case case_2
+    solve( !MasterKey( $sid, $eid_new, ~msk_new ) ▶₁ #j )
+      case KA_GenerateMasterKey
+      solve( (∃ S #r.
+               (RevealSubReadKey( S, $sid, $eid_new, ~msk_new ) @ #r))  ∥
+             (∀ #k. (K( ~msk_new ) @ #k) ⇒ ⊥) )
+        case case_1
+        solve( !KAVk( pk(x) ) ▶₃ #j )
+          case KA_Setup
+          solve( !SubReadKey( $S, $sid, $eid_new, ~msk_new ) ▶₀ #r )
+            case KA_IssueReadCredential
+            solve( !KU( sign(<'epochadv', $sid, h(~msk_new)>, ~skKA) ) @ #vk.6 )
+              case KA_AuthEpochAdvance
+              by contradiction /* from formulas */
+            next
+              case c_sign
+              by solve( !KU( ~skKA ) @ #vk.7 )
+            qed
+          qed
+        qed
+      next
+        case case_2
+        solve( !KAVk( pk(x) ) ▶₃ #j )
+          case KA_Setup
+          solve( !KU( sign(<'epochadv', $sid, h(~msk_new)>, ~skKA) ) @ #vk.6 )
+            case KA_AuthEpochAdvance
+            by contradiction /* from formulas */
+          next
+            case c_sign
+            by solve( !KU( ~skKA ) @ #vk.7 )
+          qed
+        qed
+      qed
+    qed
+  qed
+qed
+
+rule (modulo E) reveal_cred:
+   [ !Credential( $P, $sid, $eid, ~cred ) ]
+  --[ Reveal( $P ), RevealCred( $P, $sid, $eid, ~cred ) ]->
+   [ Out( ~cred ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) reveal_symkey:
+   [ !EnvSecret( $P, $sid, $eid, nym, d, ~k, ~m ) ]
+  --[ Reveal( $P ), RevealKey( $P, $sid, $eid, nym, ~k ) ]->
+   [ Out( ~k ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) reveal_msg:
+   [ !EnvSecret( $P, $sid, $eid, nym, d, ~k, ~m ) ]
+  --[ Reveal( $P ), RevealMsg( $P, $sid, $eid, nym, ~m ) ]->
+   [ Out( ~m ) ]
+
+  /* has exactly the trivial AC variant */
+
+rule (modulo E) reveal_subreadkey:
+   [ !SubReadKey( $S, $sid, $eid, ~msk ) ]
+  --[ RevealSubReadKey( $S, $sid, $eid, ~msk ) ]->
+   [ Out( ~msk ) ]
+
+  /* has exactly the trivial AC variant */
+
+/* All wellformedness checks were successful. */
+
+/*
+Generated from:
+Tamarin version 1.12.0
+Maude version 3.2 (unsupported)
+Git revision: 82780bbaf3328a45f624ddb41e51bf75425f851c (with uncommited changes), branch: master
+Compiled at: 2026-03-07 14:22:39.174278293 UTC
+*/
+
+end
